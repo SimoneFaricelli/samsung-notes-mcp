@@ -4,9 +4,8 @@
 # ──────────────────────────────────────────────────────────────
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$serverPy = Join-Path $here "server.py"
-$venv = Join-Path $here ".venv"
-$venvPy = Join-Path $venv "Scripts\python.exe"
+$serverJs = Join-Path $here "server.mjs"
+$minMajor = 22; $minMinor = 13   # node:sqlite ships unflagged from Node 22.13
 
 function Step($msg)  { Write-Host ""; Write-Host "> $msg" -ForegroundColor Cyan }
 function Ok($msg)    { Write-Host "  [OK] $msg" -ForegroundColor Green }
@@ -34,63 +33,56 @@ if (-not (Test-Path $db)) {
 }
 Ok "Samsung Notes data found"
 
-# ── 2. Python (install if missing) ───────────────────────────
-Step "Checking for Python 3.10+"
-$python = $null
-foreach ($cand in @("python", "py")) {
-    $cmd = Get-Command $cand -ErrorAction SilentlyContinue
-    if ($cmd) {
-        try {
-            $v = & $cmd.Source --version 2>$null
-            if ($v -match "Python 3\.(\d+)") {
-                if ([int]$Matches[1] -ge 10) { $python = $cmd.Source; break }
-            }
-        } catch {}
+# ── 2. Node.js (install if missing or too old) ───────────────
+function Find-Node {
+    $cmd = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $cmd) { return $null }
+    try { $v = & $cmd.Source --version 2>$null } catch { return $null }
+    if ($v -match "^v(\d+)\.(\d+)") {
+        $maj = [int]$Matches[1]; $min = [int]$Matches[2]
+        if ($maj -gt $minMajor -or ($maj -eq $minMajor -and $min -ge $minMinor)) {
+            return @{ Path = $cmd.Source; Version = $v }
+        }
     }
+    return $null
 }
-if (-not $python) {
-    Write-Host "  Python not found — installing it (1-2 minutes)..."
+
+Step "Checking for Node.js $minMajor.$minMinor+"
+$node = Find-Node
+if (-not $node) {
+    Write-Host "  Node.js $minMajor.$minMinor+ not found — installing the LTS version (1-2 minutes)..."
     $winget = "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe"
     if (-not (Test-Path $winget)) { $winget = "winget" }
-    & $winget install --id Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements
-    Write-Host ""
-    Write-Host "  Python is installed." -ForegroundColor Yellow
-    Write-Host "  Close this window and run install.bat once more (so the new PATH is picked up)." -ForegroundColor Yellow
-    exit 0
+    & $winget install --id OpenJS.NodeJS.LTS --silent --accept-package-agreements --accept-source-agreements
+    # Pick up the new PATH without opening a new window.
+    $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
+    $node = Find-Node
+    if (-not $node) {
+        Write-Host ""
+        Write-Host "  Node.js is installed." -ForegroundColor Yellow
+        Write-Host "  Close this window and run install.bat once more (so the new PATH is picked up)." -ForegroundColor Yellow
+        exit 0
+    }
 }
-Ok "Python found: $python"
+$nodeExe = $node.Path
+Ok "Node.js $($node.Version) found: $nodeExe"
 
-# ── 3. Private environment + packages ────────────────────────
-# A project-local venv keeps this server's packages separate from your
-# global Python. mcp is pinned below 2.0: server.py uses the v1 FastMCP API,
-# which mcp 2.x renamed. av reads voice-recording durations; pymupdf turns
-# rendered pages into images.
-Step "Installing required packages (mcp<2, pillow, av, pymupdf) into .venv"
-if (-not (Test-Path $venvPy)) { & $python -m venv $venv }
-& $venvPy -m pip install --quiet --upgrade "mcp[cli]<2" pillow av pymupdf
+# ── 3. Packages ──────────────────────────────────────────────
+# Installed into node_modules\ next to this script. sharp draws the page
+# images, @twango/sdocx redraws handwriting from the pen strokes.
+Step "Installing required packages (npm install)"
+$npm = Join-Path (Split-Path -Parent $nodeExe) "npm.cmd"
+if (-not (Test-Path $npm)) { $npm = "npm.cmd" }
+Push-Location $here
+try {
+    & $npm install --omit=dev --no-audit --no-fund --loglevel=error
+    if ($LASTEXITCODE -ne 0) { Fail "npm install failed (see the messages above)."; exit 1 }
+} finally { Pop-Location }
 Ok "Packages installed"
-
-# ── 3b. Handwriting renderer (optional, needs Node.js) ──────
-# Draws every page's pen strokes from the note files (sdocx, GPL-3.0, run as
-# a separate program). Without it only pages the Samsung Notes app has
-# cached can be viewed.
-Step "Installing the handwriting page renderer (Node.js)"
-$npm = Get-Command npm -ErrorAction SilentlyContinue
-if ($npm) {
-    Push-Location (Join-Path $here "render")
-    & $npm.Source install --silent --no-audit --no-fund
-    Pop-Location
-    Ok "Renderer installed"
-} else {
-    Write-Host "  Node.js not found — skipping. Install it (winget install OpenJS.NodeJS.LTS)" -ForegroundColor Yellow
-    Write-Host "  and run install.bat again to read every handwritten page." -ForegroundColor Yellow
-}
 
 # ── 4. Self-test ─────────────────────────────────────────────
 Step "Test: reading your notes"
-$env:PYTHONIOENCODING = "utf-8"
-$env:SN_HERE = $here
-$test = & $venvPy -c "import sys, os, json; sys.path.insert(0, os.environ['SN_HERE']); import server; d = json.loads(server.samsung_notes_list_folders()); print(d['folder_count'])"
+$test = & $nodeExe $serverJs --self-test
 if ($LASTEXITCODE -ne 0) {
     Fail "Reading notes failed. Make sure Samsung Notes has finished syncing."
     exit 1
@@ -100,20 +92,12 @@ Ok "Found $test note folders — working!"
 # ── 5. Register with Claude Desktop ──────────────────────────
 Step "Registering with Claude Desktop"
 if (Test-Path "$env:APPDATA\Claude") {
-    $cfgPath = "$env:APPDATA\Claude\claude_desktop_config.json"
-    if (Test-Path $cfgPath) { Copy-Item $cfgPath "$cfgPath.bak" -Force }
-    $env:SN_SERVER = $serverPy
-    $env:SN_PY = $venvPy
-    & $venvPy -c @"
-import json, os, pathlib
-p = pathlib.Path(os.environ['APPDATA']) / 'Claude' / 'claude_desktop_config.json'
-cfg = json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}
-cfg.setdefault('mcpServers', {})['samsung-notes'] = {
-    'command': os.environ['SN_PY'], 'args': [os.environ['SN_SERVER']]}
-p.parent.mkdir(parents=True, exist_ok=True)
-p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding='utf-8')
-"@
-    Ok "Registered with Claude Desktop (restart Claude Desktop). Old config backed up to claude_desktop_config.json.bak"
+    & $nodeExe (Join-Path $here "scripts\register-desktop.mjs") | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        Ok "Registered with Claude Desktop (restart Claude Desktop). Old config backed up to claude_desktop_config.json.bak"
+    } else {
+        Write-Host "  Claude Desktop registration failed — see README (Manual install)." -ForegroundColor Yellow
+    }
 } else {
     Write-Host "  Claude Desktop not found — skipping. (https://claude.ai/download)"
 }
@@ -124,12 +108,12 @@ $claudeCmd = Get-Command claude -ErrorAction SilentlyContinue
 if ($claudeCmd) {
     # PowerShell passes arguments directly, so spaces in paths are safe
     try { & $claudeCmd.Source mcp remove --scope user samsung-notes *> $null } catch {}
-    & $claudeCmd.Source mcp add --scope user samsung-notes -- $venvPy $serverPy
+    & $claudeCmd.Source mcp add --scope user samsung-notes -- $nodeExe $serverJs
     if ($LASTEXITCODE -eq 0) {
         Ok "Registered with Claude Code (available from your next session)"
     } else {
         Write-Host "  Claude Code registration failed. Run this yourself:" -ForegroundColor Yellow
-        Write-Host "    claude mcp add --scope user samsung-notes -- `"$venvPy`" `"$serverPy`""
+        Write-Host "    claude mcp add --scope user samsung-notes -- `"$nodeExe`" `"$serverJs`""
     }
 } else {
     Write-Host "  Claude Code not found — skipping."
@@ -147,3 +131,6 @@ Write-Host '   "Search my Samsung Notes for quadratic equations"'
 Write-Host '   "Show me the first page of the <name> note"  (handwriting is visible too)'
 Write-Host ""
 Write-Host "Note: if you move this folder, run install.bat again to re-register."
+if (Test-Path (Join-Path $here ".venv")) {
+    Write-Host "The old Python .venv folder is no longer used; you can delete it."
+}

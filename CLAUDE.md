@@ -5,8 +5,13 @@
   PDFs, handwritten pages, voice-recording metadata) from the local Samsung Notes
   for Windows database. Many users are not developers — when helping one, explain
   things step by step and run commands for them.
-- Language/runtime: Python 3.10+, single file `server.py` (deps: `mcp[cli]<2`, `pillow`, `av`, `pymupdf`; optional node + `render/`,
-  installed into `.venv` by `setup.ps1` — mcp 2.x renamed FastMCP and breaks the import)
+- Language/runtime: Node.js >= 22.13, plain ESM JavaScript, no build step. `server.mjs` (entry,
+  stdio/HTTP) + `src/` (`db.mjs`, `notes.mjs`, `render.mjs`, `tools.mjs`). Deps: `@modelcontextprotocol/sdk` 1.x,
+  `zod`, `@twango/sdocx` (WASM, in-process), `sharp`, `music-metadata`, `fflate`; SQLite is the built-in `node:sqlite`.
+  Rewritten from the original Python server (v1); tool names/params/JSON shapes are unchanged.
+- License: GPL-3.0-or-later (sdocx is GPL and loaded in-process); original MIT notice in `NOTICE-MIT`.
+- Tests: `npm test` (node:test; `test/fixture.mjs` builds a fake LocalState incl. a real sample .sdocx).
+  This dev host may be Linux: run them in Docker `node:22`.
 - Docs: `README.md` (user guide + technical notes). Installer: `install.bat` → `setup.ps1`
 
 ## Architecture
@@ -14,7 +19,7 @@
 Galaxy Tab/phone → Samsung Cloud → Samsung Notes Windows app
   → %LOCALAPPDATA%\Packages\SAMSUNGELECTRONICSCoLtd.SamsungNotes_*\LocalState
       Storage.sqlite (note metadata + text)  +  wdoc\<uuid>\ (page JPGs, PDFs)
-  → server.py
+  → server.mjs
       stdio mode  → Claude Code (user scope) + Claude Desktop on this PC
       --http mode → 127.0.0.1:8788, secret URL path → Tailscale Funnel
                     → https://<device>.<tailnet>.ts.net/<secret>/mcp
@@ -24,10 +29,10 @@ Galaxy Tab/phone → Samsung Cloud → Samsung Notes Windows app
 ## Moving parts (where to look when debugging)
 | Part | Location |
 |---|---|
-| Server | `server.py` here; 11 tools, all read-only |
+| Server | `server.mjs` + `src/tools.mjs` here; 11 tools, all read-only |
 | Secret URL token | `http_secret.txt` here (gitignored; rotate = delete + restart task + re-add connector) |
-| HTTP server log | `server.log` here (only written in --http mode under pythonw) |
-| Auto-start (optional, remote setups only) | e.g. a Scheduled Task running `pythonw server.py --http` at logon (`SamsungNotesMCP` in the commands below) |
+| HTTP server log | `server.log` here (written in --http mode, also mirrored to stderr) |
+| Auto-start (optional, remote setups only) | e.g. a Scheduled Task running `node server.mjs --http` at logon (`SamsungNotesMCP` in the commands below) |
 | Tunnel | `& "C:\Program Files\Tailscale\tailscale.exe" funnel status` (`--bg 8788`, persists) |
 | Claude Code registration | `claude mcp list` → `samsung-notes` (user scope, stdio) |
 | Claude Desktop registration | `%APPDATA%\Claude\claude_desktop_config.json` → `mcpServers.samsung-notes` |
@@ -43,8 +48,10 @@ Stop-ScheduledTask -TaskName SamsungNotesMCP; Start-ScheduledTask -TaskName Sams
 #   POST {"jsonrpc":"2.0","id":1,"method":"initialize",...} with
 #   Accept: application/json, text/event-stream
 #   to https://<funnel hostname from `tailscale funnel status`>/<secret from http_secret.txt>/mcp
-# Tools can also be tested directly (they're plain sync functions):
-.\.venv\Scripts\python.exe -c "import server; print(server.samsung_notes_recent(3))"
+# Quick check against the real notes (prints the folder count):
+node server.mjs --self-test
+# Point the server at another LocalState copy (tests use this):
+$env:SAMSUNG_NOTES_DIR = "C:\path\to\LocalState"; node server.mjs --self-test
 ```
 
 ## Key decisions / hard-won gotchas (do not rediscover these)
@@ -52,26 +59,31 @@ Stop-ScheduledTask -TaskName SamsungNotesMCP; Start-ScheduledTask -TaskName Sams
   OneNote feed; Samsung notes never reach Graph-visible notebooks). Never suggest it.
 - **Read-only is a hard rule**: DB is snapshot-copied to %TEMP% before reads
   (never lock the live DB); wdoc format is undocumented — writing risks corrupting sync.
-- **421 from funnel**: MCP SDK DNS-rebinding protection only allows localhost by
-  default; server adds the Tailscale DNSName to `allowed_hosts` at startup.
-- **Encoding trap**: on non-UTF-8 Windows locales (e.g. Korean cp949) any `subprocess`
-  capture needs `encoding="utf-8"`, or it crashes/returns None on non-ASCII output.
-- **pythonw trap**: `sys.stdout/stderr` are `None` under the scheduled task;
-  server redirects them to `server.log` in --http mode. Don't add bare prints.
+- **421 from funnel**: server.mjs checks the Host header itself (localhost, 127.0.0.1 and
+  the Tailscale DNSName from `tailscale status --json`); looked up in the background at
+  startup (10 tries, 3 s apart) and again, throttled to once a minute, on any rejected request.
+- **Encoding trap**: on non-UTF-8 Windows locales (e.g. Korean cp949) child-process output
+  must be decoded as UTF-8 explicitly (`execFile(..., { encoding: "utf8" })`).
+- **stdout is the MCP channel in stdio mode**: never `console.log` there; log to stderr.
+  `--self-test`/`--help` are the only stdout writers.
+- **node:sqlite ExperimentalWarning** is filtered in `src/db.mjs` (only that one warning);
+  `node:sqlite` is imported dynamically after the filter is installed — keep it that way.
 - **Handwriting**: pen strokes live in undocumented `.page`/`note.note` binaries.
-  A note's `wdoc\<uuid>\` folder is an unzipped `.sdocx`; `_sdocx_render` zips a
-  temp copy and runs `render/render.mjs` (node + `@twango/sdocx` WASM, GPL-3.0,
-  separate process) → SVG → `pymupdf` raster. sdocx clips to the note's page size
-  (often 1080 px) but tablet strokes can use a 1600 px canvas — render.mjs grows the
-  SVG viewport to the stroke bboxes; don't remove that. sdocx skips trailing blank pages.
+  A note's `wdoc\<uuid>\` folder is an unzipped `.sdocx`; `src/render.mjs` zips it in
+  memory (fflate, stored) → `DocumentSession` (`@twango/sdocx` WASM) → SVG → `sharp` JPEG.
+  Parsed sessions are LRU-cached (3 notes, keyed by file paths+sizes+mtimes). sdocx clips
+  to the note's page size (often 1080 px) but tablet strokes can use a 1600 px canvas —
+  `growSvgToContent` grows the SVG viewport to the page's `content_bbox`; don't remove that.
+  sdocx >= 1.2 moved per-object bboxes deeper in `inspection()`; use
+  `inspection().layout.pages[i].page.content_bbox` (indexed by VISIBLE page). sdocx skips blank pages.
   Page order: `PageDB` by `_id`, else UUIDs parsed from `pageIdInfo.dat` ('$' +
-  UTF-16LE). Fallback without node: app cache `Thumbnail\<note-uuid>\<n>\<page-uuid>.jpeg`
+  UTF-16LE). Fallback when sdocx fails: app cache `Thumbnail\<note-uuid>\<n>\<page-uuid>.jpeg`
   (~286 px; recent app versions may never write it — verified empty on one PC even
   after opening/scrolling). Page JPGs in `wdoc\<uuid>\` / `media\` (`N@` prefix =
   page order) are imported PDF/photo backgrounds WITHOUT strokes.
 - **Voice recordings**: `.m4a` in `wdoc\<uuid>\media\` (`N@` prefix = order);
-  NoteDB.VoiceName labels them. Listed only — local transcription (faster-whisper)
-  was tried and dropped as too slow; also faster-whisper 1.2.1 breaks with av>=17.
+  NoteDB.VoiceName labels them; durations via `music-metadata`. Listed only — local
+  transcription (faster-whisper) was tried in v1 and dropped as too slow.
 - **Locked notes** are listed but content is encrypted; **freshness** depends on
   the Samsung Notes Windows app having synced (open the app to force it).
 

@@ -1,10 +1,19 @@
 # Samsung Notes MCP
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)
-![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB)
+![Node.js 22.13+](https://img.shields.io/badge/node-22.13%2B-5FA04E)
 ![MCP](https://img.shields.io/badge/MCP-server-8A2BE2)
 ![Read-only](https://img.shields.io/badge/access-read--only-success)
+
+> [!IMPORTANT]
+> **This fork is a complete rewrite in Node.js, licensed under GPL-3.0.**
+> - **100% Node.js** (plain ESM JavaScript, no build step): no Python, no virtualenv. One runtime, Node.js 22.13+.
+> - **Handwriting is drawn in process** by the [sdocx](https://github.com/twangodev/sdocx) WebAssembly renderer, so there's no separate render process and no temp files.
+> - **Licence: [GPL-3.0-or-later](LICENSE)**, because sdocx (GPL-3.0) now runs inside the server. The original Python
+>   project by [kraewon7422](https://github.com/kraewon7422/samsung-notes-mcp) is MIT; its notice is kept in [`NOTICE-MIT`](NOTICE-MIT).
+> - **Drop-in compatible:** same 11 tools, same parameters, same JSON output. To switch, run `install.bat` again.
+> - Also fixes handwriting pages written on a tablet being cut off at the right edge with current sdocx (≥ 1.2).
 
 **Give Claude read access to your Samsung Notes — typed text, PDFs, voice memos, and your actual handwriting.**
 
@@ -49,8 +58,7 @@ search, read, and *look at*.
 | Windows 10 or 11 | Samsung Notes for PC only exists on Windows |
 | [Samsung Notes](https://apps.microsoft.com/search?query=samsung+notes) from the Microsoft Store, signed in, notes synced | It's the data source |
 | [Claude Desktop or Claude Code](https://claude.ai/download) | The client that calls the tools |
-| Python 3.10+ | The installer installs it for you if missing |
-| Node.js 18+ *(recommended)* | Draws handwritten pages — `winget install OpenJS.NodeJS.LTS` |
+| Node.js 22.13+ | Runs the server. The installer installs it for you if missing |
 
 **Then:**
 
@@ -59,10 +67,12 @@ search, read, and *look at*.
 3. Wait for **"Setup complete"**, then restart Claude Desktop / open a new Claude Code session.
 4. Ask Claude: *"Show my Samsung Notes folders."*
 
-The installer creates a project-local `.venv`, installs the Python packages, runs
-`npm install` for the renderer (if Node.js is present), checks that it can see your notes,
-and registers the server as `samsung-notes` in both Claude Desktop and Claude Code.
-Your existing Claude Desktop config is backed up first.
+The installer installs Node.js if needed, runs `npm install` in this folder, checks that it
+can see your notes, and registers the server as `samsung-notes` in both Claude Desktop and
+Claude Code. Your existing Claude Desktop config is backed up first.
+
+> **Upgrading from the Python version?** Just run `install.bat` again: it re-registers the
+> server with Node. The old `.venv` folder is no longer used and can be deleted.
 
 ## Manual install (for developers)
 
@@ -72,22 +82,16 @@ Prefer to see every step? This is all `install.bat` does:
 git clone https://github.com/kraewon7422/samsung-notes-mcp.git
 cd samsung-notes-mcp
 
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install "mcp[cli]<2" pillow av pymupdf
-
-# optional, but needed for full handwriting rendering
-cd render; npm install; cd ..
+npm install --omit=dev
 
 # smoke test — should print your folder count
-.\.venv\Scripts\python.exe -c "import server, json; print(json.loads(server.samsung_notes_list_folders())['folder_count'])"
+node server.mjs --self-test
 ```
-
-> `mcp<2` is pinned on purpose: the server uses the v1 `FastMCP` API, which mcp 2.x renamed.
 
 **Register with Claude Code:**
 
 ```powershell
-claude mcp add --scope user samsung-notes -- "$PWD\.venv\Scripts\python.exe" "$PWD\server.py"
+claude mcp add --scope user samsung-notes -- node "$PWD\server.mjs"
 ```
 
 **Register with Claude Desktop** — add this to `%APPDATA%\Claude\claude_desktop_config.json`
@@ -97,8 +101,8 @@ claude mcp add --scope user samsung-notes -- "$PWD\.venv\Scripts\python.exe" "$P
 {
   "mcpServers": {
     "samsung-notes": {
-      "command": "C:\\path\\to\\samsung-notes-mcp\\.venv\\Scripts\\python.exe",
-      "args": ["C:\\path\\to\\samsung-notes-mcp\\server.py"]
+      "command": "C:\\Program Files\\nodejs\\node.exe",
+      "args": ["C:\\path\\to\\samsung-notes-mcp\\server.mjs"]
     }
   }
 }
@@ -148,29 +152,31 @@ You never call tools by name — just talk to Claude.
                    └─ wdoc\<note-uuid>\  pen strokes, pages, PDFs, images, audio
                                                    │  (read-only snapshot)
                                                    ▼
-                                              server.py ─── stdio ──▶ Claude Desktop / Claude Code
+                                             server.mjs ─── stdio ──▶ Claude Desktop / Claude Code
                                                    │      └─ --http ─▶ claude.ai (optional, see below)
                                                    ▼
-                              render/render.mjs (Node + sdocx WASM) ──SVG──▶ pymupdf ──▶ PNG/JPEG
+                                     sdocx (WASM, in process) ──SVG──▶ sharp ──▶ JPEG
 ```
 
-- **Text & metadata** come from `Storage.sqlite`. The live file is copied to `%TEMP%` before
-  each query, so the Samsung Notes app never sees a lock.
+- **Text & metadata** come from `Storage.sqlite`, read with Node's built-in `node:sqlite`. The
+  live file is copied to `%TEMP%` before each query, so the Samsung Notes app never sees a lock.
 - **Handwriting.** A note's `wdoc\<uuid>\` folder holds the same files as an exported
-  `.sdocx` (which is just a zip of them). The server zips a temporary copy and hands it to
-  `render/render.mjs`, which uses the [sdocx](https://github.com/twangodev/sdocx) WebAssembly
-  library to draw the page as SVG; `pymupdf` rasterises it for Claude.
+  `.sdocx` (which is just a zip of them). The server zips the folder in memory and hands it to
+  the [sdocx](https://github.com/twangodev/sdocx) WebAssembly library, which draws the page as
+  SVG; [sharp](https://sharp.pixelplumbing.com) rasterises it for Claude. The last few parsed
+  notes are kept in memory, so paging through a note is fast after the first page.
   Tablet notes often use a wider canvas (e.g. 1600 px) than the declared page (1080 px), so
   the renderer grows the viewport to fit every stroke instead of clipping it.
 - **Page order** comes from the `PageDB` table, or from `pageIdInfo.dat` for notes that have
   no `PageDB` rows (common for notes created on a phone or tablet).
-- **No Node.js?** `get_page` falls back to the app's own low-res page cache
+- **Stroke data unreadable?** `get_page` falls back to the app's own low-res page cache
   (`Thumbnail\<note-uuid>\…\<page-uuid>.jpeg`, ~286 px). Newer app versions may not write
   that cache, so in practice only the first-page thumbnail is guaranteed.
 - **Voice recordings** are the `.m4a` files in `wdoc\<uuid>\media\`; durations are read with
-  [PyAV](https://github.com/PyAV-Org/PyAV).
+  [music-metadata](https://github.com/Borewit/music-metadata).
 
-The whole server is a single file — [`server.py`](server.py) — if you want to read it end to end.
+The code is small: [`server.mjs`](server.mjs) (entry point, stdio/HTTP) and [`src/`](src)
+(`db.mjs` snapshot, `notes.mjs` note files, `render.mjs` images, `tools.mjs` the 11 tools).
 
 ## Remote access (claude.ai web / tablet)
 
@@ -179,7 +185,7 @@ tablet, run the server in HTTP mode and expose it through a tunnel you control.
 Example with [Tailscale Funnel](https://tailscale.com/kb/1223/funnel):
 
 ```powershell
-.\.venv\Scripts\python.exe server.py --http        # listens on 127.0.0.1:8788 (--port to change)
+node server.mjs --http        # listens on 127.0.0.1:8788 (--port to change)
 tailscale funnel --bg 8788
 ```
 
@@ -194,8 +200,10 @@ https://<your-funnel-host>/<contents of http_secret.txt>/mcp
 > `http_secret.txt`, restart the server, and re-add the connector.
 
 If you get **HTTP 421** through the tunnel, the server didn't recognise your hostname
-(MCP's DNS-rebinding protection). It tries to detect your Tailscale name at startup; if
-Tailscale starts slowly at boot, add your host to the `allowed` list in `server.py`.
+(DNS-rebinding protection). It looks up your Tailscale name in the background at startup
+(retrying for ~30 s) and again, at most once a minute, whenever a request is rejected, so a
+slow-starting Tailscale or a renamed machine fixes itself without a restart. Details are
+in `server.log`.
 
 ## Troubleshooting
 
@@ -204,10 +212,10 @@ Tailscale starts slowly at boot, add your host to the `allowed` list in `server.
 | Claude doesn't see the tools | Restart Claude Desktop / start a new Claude Code session. Check `claude mcp list`. |
 | "Samsung Notes is not installed" | Install it from the Microsoft Store and sign in. |
 | New notes are missing | Open Samsung Notes on the PC once so it syncs. |
-| "That page isn't ready yet" | The renderer isn't set up — install Node.js, then re-run `install.bat`. |
+| "That page isn't ready yet" | The note's stroke data couldn't be drawn and the app has no cached image. Re-run `install.bat`; if it persists, open an issue. |
 | A page takes a while | Large notes can take 10–20 s to render the first time; that's the WASM renderer working. |
-| Setup stops right after installing Python | Run `install.bat` again (the new Python isn't on `PATH` until a fresh shell). |
-| `ImportError: cannot import name 'FastMCP'` | You have mcp 2.x — reinstall with `pip install "mcp[cli]<2"`. |
+| Setup stops right after installing Node.js | Run `install.bat` again (the new Node isn't on `PATH` until a fresh shell). |
+| `No such built-in module: node:sqlite` | Your Node.js is older than 22.13 — install the current LTS (`winget install OpenJS.NodeJS.LTS`). |
 | Anything else | Open the folder in Claude Code and ask it to debug — [`CLAUDE.md`](CLAUDE.md) has the internals. |
 
 ## Limitations
@@ -229,8 +237,8 @@ Issues and pull requests are welcome! Useful things to know:
 - Keep it **read-only**. Nothing should ever write to Samsung's package folder.
 - Keep **stdio mode** working; most people never use `--http`.
 - [`CLAUDE.md`](CLAUDE.md) documents the internals and hard-won gotchas — handy for humans and coding agents alike.
-- Quick sanity check after a change: every tool is a plain function, e.g.
-  `.\.venv\Scripts\python.exe -c "import server; print(server.samsung_notes_recent(3))"`.
+- Run `npm test` after a change: it builds a fake Samsung Notes folder and exercises every
+  tool, both transports and the handwriting renderer. `node server.mjs --self-test` checks your real notes.
 
 ## Credits
 
@@ -238,12 +246,15 @@ Issues and pull requests are welcome! Useful things to know:
   English translation were contributed by **[@SurajBhari](https://github.com/SurajBhari)** — thank you! 🙏
 - Handwriting is drawn by **[sdocx](https://github.com/twangodev/sdocx)** by
   [@twangodev](https://github.com/twangodev), a reverse-engineered Samsung Notes renderer.
-- Built on the [Model Context Protocol Python SDK](https://github.com/modelcontextprotocol/python-sdk).
+- Built on the [Model Context Protocol TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk).
+- `test/assets/sample.sdocx` is a synthetic test file from the sdocx repository (GPL-3.0).
 
 ## License
 
-[MIT](LICENSE) © kraewon7422
+[GPL-3.0-or-later](LICENSE).
 
-Third-party components are installed from their own registries, not bundled here, and keep
-their own licences: [`@twango/sdocx`](https://www.npmjs.com/package/@twango/sdocx) is GPL-3.0
-(run as a separate process), [PyMuPDF](https://pymupdf.readthedocs.io) is AGPL-3.0.
+Version 2 is a Node.js rewrite that loads [`@twango/sdocx`](https://www.npmjs.com/package/@twango/sdocx)
+(GPL-3.0) in the same process, so the project as a whole is distributed under the GPL.
+It is derived from the original Python server, © kraewon7422, released under the MIT
+licence; that notice is kept in [`NOTICE-MIT`](NOTICE-MIT). Other dependencies are installed
+from npm and keep their own licences (sharp: Apache-2.0; MCP SDK, music-metadata, fflate, zod: MIT).

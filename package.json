@@ -1,0 +1,26 @@
+{
+  "name": "samsung-notes-mcp",
+  "version": "2.0.0",
+  "description": "Read-only MCP server that gives Claude access to your Samsung Notes on Windows: typed text, PDFs, voice memos and full handwritten pages.",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "main": "server.mjs",
+  "bin": {
+    "samsung-notes-mcp": "server.mjs"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@twango/sdocx": "^1.2.0",
+    "fflate": "^0.8.3",
+    "music-metadata": "^13.0.4",
+    "sharp": "^0.35.6",
+    "zod": "^4.6.7"
+  }
+}
